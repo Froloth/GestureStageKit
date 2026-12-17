@@ -2,22 +2,37 @@ import SwiftUI
 import AppKit
 import Combine
 import QuartzCore
+import IOSurface
 import GestureKit
+#if canImport(SimBridge)
 import SimBridge
+#endif
+
+fileprivate extension SimulatorAXGuideColor {
+    var stageNSColor: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+    }
+}
 
 /// 화면 미러와 오버레이의 좌표 변환.
 /// - 프레임버퍼 좌표(u,v): 시뮬레이터 세로 화면 기준 0~1
 /// - 표시 좌표(a,b): 뷰에 보이는 화면 사각형 기준 0~1 (회전 반영)
 /// - 물리 좌표: 표시 좌표에 화면비를 곱한 값(가로 1 기준). 원형 배치·회전 계산에 쓴다.
-struct DisplayMapping {
-    var rect: CGRect
-    var rotation: Int
-    var framebufferAspect: Double
+public struct DisplayMapping: Equatable, Sendable {
+    public var rect: CGRect
+    public var rotation: Int
+    public var framebufferAspect: Double
 
-    var displayAspect: Double { rotation % 180 == 0 ? framebufferAspect : 1 / framebufferAspect }
+    public init(rect: CGRect, rotation: Int, framebufferAspect: Double) {
+        self.rect = rect
+        self.rotation = rotation
+        self.framebufferAspect = framebufferAspect
+    }
 
-    func toFramebuffer(display p: NPoint) -> NPoint {
-        switch rotation {
+    public var displayAspect: Double { rotation % 180 == 0 ? framebufferAspect : 1 / framebufferAspect }
+
+    public func toFramebuffer(display p: NPoint) -> NPoint {
+        switch ((rotation % 360) + 360) % 360 {
         case 90: return NPoint(p.y, 1 - p.x)
         case 180: return NPoint(1 - p.x, 1 - p.y)
         case 270: return NPoint(1 - p.y, p.x)
@@ -25,8 +40,8 @@ struct DisplayMapping {
         }
     }
 
-    func toDisplay(framebuffer p: NPoint) -> NPoint {
-        switch rotation {
+    public func toDisplay(framebuffer p: NPoint) -> NPoint {
+        switch ((rotation % 360) + 360) % 360 {
         case 90: return NPoint(1 - p.y, p.x)
         case 180: return NPoint(1 - p.x, 1 - p.y)
         case 270: return NPoint(p.y, 1 - p.x)
@@ -34,20 +49,20 @@ struct DisplayMapping {
         }
     }
 
-    func displayPoint(view: CGPoint) -> NPoint {
+    public func displayPoint(view: CGPoint) -> NPoint {
         NPoint((view.x - rect.minX) / max(1, rect.width), (view.y - rect.minY) / max(1, rect.height))
     }
 
-    func viewPoint(display p: NPoint) -> CGPoint {
+    public func viewPoint(display p: NPoint) -> CGPoint {
         CGPoint(x: rect.minX + p.x * rect.width, y: rect.minY + p.y * rect.height)
     }
 
-    func viewPoint(framebuffer p: NPoint) -> CGPoint { viewPoint(display: toDisplay(framebuffer: p)) }
+    public func viewPoint(framebuffer p: NPoint) -> CGPoint { viewPoint(display: toDisplay(framebuffer: p)) }
 
-    func physical(_ display: NPoint) -> NPoint { NPoint(display.x, display.y * displayAspect) }
-    func display(physical p: NPoint) -> NPoint { NPoint(p.x, p.y / displayAspect) }
+    public func physical(_ display: NPoint) -> NPoint { NPoint(display.x, display.y * displayAspect) }
+    public func display(physical p: NPoint) -> NPoint { NPoint(p.x, p.y / displayAspect) }
 
-    func edge(forFramebuffer p: NPoint) -> ScreenEdge? {
+    public func edge(forFramebuffer p: NPoint) -> ScreenEdge? {
         let horizontalMargin = 0.025
         let verticalMargin = horizontalMargin / framebufferAspect
         if p.y >= 1 - verticalMargin { return .bottom }
@@ -85,9 +100,36 @@ private enum DragAction {
     case visionCamera(start: CGPoint, camera: VisionCamera, pan: Bool)
 }
 
-final class ScreenNSView: NSView, NSMenuDelegate {
-    weak var model: AppModel? {
-        didSet { if model !== oldValue { observe() } }
+public final class ScreenNSView: NSView, NSMenuDelegate {
+    private struct ObservedHostSnapshot: Equatable {
+        var pins: [NPoint]
+        var pointerMode: PointerMode
+        var previewFlash: Bool
+        var directFingers: Int
+        var showTouches: Bool
+        var showTrails: Bool
+        var showFrame: Bool
+        var displayRotation: Int
+
+        @MainActor
+        init(_ host: any SimulatorStageHost) {
+            pins = host.pins
+            pointerMode = host.pointerMode
+            previewFlash = host.previewFlash
+            directFingers = host.directFingers
+            showTouches = host.showTouches
+            showTrails = host.showTrails
+            showFrame = host.showFrame
+            displayRotation = host.displayRotation
+        }
+    }
+
+    public weak var model: (any SimulatorStageHost)? {
+        didSet {
+            if (model as AnyObject?) !== (oldValue as AnyObject?) {
+                observe()
+            }
+        }
     }
 
     private let deviceLayer = CALayer()
@@ -102,6 +144,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
     private var isWindowVisible = true
     private var pendingSurfaceChangeOnVisible = false
     private var cancellables: Set<AnyCancellable> = []
+    private var lastHostSnapshot: ObservedHostSnapshot?
 
     // 프레임
     private var chrome: DeviceChrome?
@@ -116,7 +159,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
     private var downEdge: ScreenEdge?
     private var dragMoved = false
     /// 가장자리 띠에서 누른 터치는 바로 보내지 않고 기다린다. 끌면 시스템 엣지 제스처로, 그냥 떼면 보통 탭으로 보낸다.
-    /// (누르자마자 엣지 제스처로 보내면 가장자리 가까운 버튼을 눌러도 앱이 탭을 받지 못했다.)
     private var pendingEdgeStart: (display: NPoint, view: CGPoint, count: Int)?
     private var pendingEdgeTimer: Timer?
     /// 엣지 제스처로 볼 최소 이동 거리(뷰 pt).
@@ -134,24 +176,25 @@ final class ScreenNSView: NSView, NSMenuDelegate {
     private var wheelTarget: NPoint?
     private var wheelTimer: Timer?
 
-    var mapping = DisplayMapping(rect: .zero, rotation: 0, framebufferAspect: 2.17)
+    public var mapping = DisplayMapping(rect: .zero, rotation: 0, framebufferAspect: 2.17)
 
-    override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    public override var isFlipped: Bool { true }
+    public override var acceptsFirstResponder: Bool { true }
 
-    override func becomeFirstResponder() -> Bool {
+    public override func becomeFirstResponder() -> Bool {
         model?.screenHasKeyboardFocus = true
         return super.becomeFirstResponder()
     }
 
-    override func resignFirstResponder() -> Bool {
+    public override func resignFirstResponder() -> Bool {
         model?.screenHasKeyboardFocus = false
         model?.releaseForwardedKeys()
         return super.resignFirstResponder()
     }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override init(frame frameRect: NSRect) {
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -180,7 +223,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         addSubview(overlay)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
                                        owner: self))
-        // 누르는 도중 앱·창이 입력을 잃으면(⌘Tab, 다른 창 클릭 등) mouseUp·keyUp이 오지 않을 수 있다. 그때 손가락과 전달 중이던 키를 모두 뗀다.
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.cancelActiveAction()
@@ -191,7 +233,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     private var flagsMonitor: Any?
 
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if window !== newWindow {
             model?.releaseForwardedKeys()
@@ -246,7 +288,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         finishAction(at: mouseInView.map { mapping.displayPoint(view: $0) } ?? NPoint(0.5, 0.5))
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    public required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
@@ -258,7 +300,9 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     private func observe() {
         cancellables.removeAll()
+        lastHostSnapshot = nil
         guard let model else { return }
+        observeHost(model)
         model.live.$touches.sink { [weak self] points in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -268,25 +312,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         }.store(in: &cancellables)
         model.live.$hoverEdge.removeDuplicates().sink { [weak self] _ in
             DispatchQueue.main.async { self?.overlay.needsDisplay = true }
-        }.store(in: &cancellables)
-        model.$pins.sink { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.overlay.needsDisplay = true
-                self?.updateHint()
-            }
-        }.store(in: &cancellables)
-        model.$pointerMode.sink { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.window?.invalidateCursorRects(for: self!)
-                self?.updateHint()
-                self?.overlay.needsDisplay = true
-            }
-        }.store(in: &cancellables)
-        model.$previewFlash.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.overlay.needsDisplay = true }
-        }.store(in: &cancellables)
-        model.$directFingers.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.updateHint(); self?.overlay.needsDisplay = true }
         }.store(in: &cancellables)
         // 접근성 검사: 번호 상자·격자·선택 강조를 다시 그리고, 화면에서 선택 중이면 커서·안내를 바꾼다.
         let ax = model.ax
@@ -303,7 +328,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         ax.$picking.removeDuplicates().sink { [weak self] picking in
             DispatchQueue.main.async {
                 guard let self else { return }
-                // 화면에서 선택을 켜면 진행 중인 조작을 먼저 끝낸다(눌린 손가락이 남지 않게).
                 if picking { self.cancelActiveAction() }
                 self.window?.invalidateCursorRects(for: self)
                 self.updateHint()
@@ -312,9 +336,32 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         }.store(in: &cancellables)
     }
 
+    private func observeHost<H: SimulatorStageHost>(_ host: H) {
+        lastHostSnapshot = ObservedHostSnapshot(host)
+        host.objectWillChange.sink { [weak self, weak host] _ in
+            DispatchQueue.main.async {
+                guard let self, let host else { return }
+                let next = ObservedHostSnapshot(host)
+                let prev = self.lastHostSnapshot
+                guard next != prev else { return }
+                self.lastHostSnapshot = next
+                if prev?.showFrame != next.showFrame || prev?.displayRotation != next.displayRotation {
+                    self.updateGeometry()
+                }
+                if prev?.pointerMode != next.pointerMode {
+                    self.window?.invalidateCursorRects(for: self)
+                }
+                if prev?.pins != next.pins || prev?.pointerMode != next.pointerMode || prev?.directFingers != next.directFingers {
+                    self.updateHint()
+                }
+                self.refreshOverlay()
+            }
+        }.store(in: &cancellables)
+    }
+
     // MARK: Screen
 
-    func attach(_ controller: DeviceController?) {
+    public func attach(_ controller: DeviceController?) {
         guard controller?.session !== session else { return }
         if let screenObserverToken, let session {
             session.removeScreenUpdateObserver(screenObserverToken)
@@ -345,12 +392,9 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         let surfaceChanged: () -> Void = { [weak self] in self?.reloadSurface() }
         lastDamage = 0
         screenObserverToken = current.addScreenUpdateObserver(frameHandler: frame, surfaceHandler: surfaceChanged)
-        // 기기에 새로 붙었을 때 인스펙터 입력창 등을 쓰고 있지 않으면 화면이 바로 키보드 입력을 받을 수 있게 한다.
         if let window, window.firstResponder == nil || window.firstResponder === window {
             window.makeFirstResponder(self)
         }
-        // 일부 런타임은 화면 갱신(damage) 알림을 보내지 않는다. 알림이 한 번도 오지 않은 동안에만 30Hz로 직접 갱신하고,
-        // 첫 damage 알림이 도착하면 즉시 타이머를 해제해 유휴 CPU/WindowServer 합성을 0%로 낮춘다.
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
             guard let self else { t.invalidate(); return }
             guard self.lastDamage == 0 else {
@@ -366,7 +410,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         refreshTimer = timer
     }
 
-    /// IOSurface 내용이 바뀌었음을 레이어에 알린다(CALayer의 비공개 셀렉터 setContentsChanged).
     private var damageCount = 0
     private var lastDamage: CFTimeInterval = 0
     private var fpsWindowStart = Date()
@@ -394,18 +437,18 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         needsLayout = true
     }
 
-    override func layout() {
+    public override func layout() {
         super.layout()
         updateGeometry()
     }
 
-    override func viewDidChangeBackingProperties() {
+    public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         chromeKey = ""
         updateGeometry()
     }
 
-    func updateGeometry() {
+    public func updateGeometry() {
         guard let model else { return }
         let fbSize: CGSize
         if let surface {
@@ -417,7 +460,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         let scale = session?.screenScale ?? 0
         let screenPt = scale > 0 ? CGSize(width: fbSize.width / scale, height: fbSize.height / scale) : fbSize
 
-        // 화면마다 프레임이 다를 수 있다(iPhone Duo: 바깥 화면 phone15, 안쪽 화면 phone14).
         let chromeID = model.showFrame ? (session?.currentChromeIdentifier() ?? session?.chromeIdentifier) : nil
         if let chromeID, chrome?.identifier != chromeID {
             chrome = DeviceChrome.load(identifier: chromeID)
@@ -428,7 +470,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         let rotation = model.displayRotation
         let canvas = chromeLayout.canvasSize
         let rotatedCanvas = rotation % 180 == 0 ? canvas : CGSize(width: canvas.height, height: canvas.width)
-        // 오른쪽 베젤 옆 2단 세로 컨트롤 독과 위쪽 상태 칩 자리만 비워 기기 화면을 훨씬 크게 그린다.
         let insets = NSEdgeInsets(top: 44, left: 26, bottom: 24, right: 68)
         let available = CGRect(x: insets.left, y: insets.top,
                                width: max(10, bounds.width - insets.left - insets.right),
@@ -468,7 +509,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         let shadowRect = scaled(activeChrome != nil ? chromeLayout.frameRect : chromeLayout.screenRect)
         let radius = min(activeChrome.map { $0.outerCornerRadius * zoom } ?? min(shadowRect.width, shadowRect.height) * 0.09,
                          min(shadowRect.width, shadowRect.height) / 2)
-        // 완성 이미지 프레임은 모서리마다 둥글기가 달라(Duo 바깥 화면) 그림 모양 그대로 그림자를 만든다.
         deviceLayer.shadowPath = activeChrome?.composite != nil ? nil
             : CGPath(roundedRect: shadowRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         CATransaction.commit()
@@ -495,8 +535,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     private func renderChromeIfNeeded(_ chrome: DeviceChrome?, zoom: CGFloat) {
         guard let chrome else { return }
-        // 창 크기를 조절(zoom 변화)할 때마다 9장의 PDF 베젤을 메인 스레드에서 다시 래스터라이즈하지 않도록
-        // 기기 캔버스 고유 해상도 기준으로 한 번만 비트맵을 만들고, 리사이즈 시에는 CALayer 삼선형 GPU 필터로 즉시 스케일링한다.
         let backing = min(2.0, max(1.0, window?.backingScaleFactor ?? 2.0))
         let canvasW = max(1, Int(chromeLayout.canvasSize.width.rounded()))
         let canvasH = max(1, Int(chromeLayout.canvasSize.height.rounded()))
@@ -523,7 +561,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         chromeLayer.contents = rep.cgImage
     }
 
-    func refreshOverlay() {
+    public func refreshOverlay() {
         overlay.mapping = mapping
         overlay.model = model
         overlay.ghosts = currentGhosts()
@@ -532,7 +570,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     // MARK: Cursor
 
-    override func resetCursorRects() {
+    public override func resetCursorRects() {
         super.resetCursorRects()
         guard let model, model.controller != nil else { return }
         if model.ax.picking {
@@ -550,7 +588,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
     }
 
     /// 손끝 모양의 동그란 커서(실제로 닿는 위치가 원 가운데).
-    static let touchCursor: NSCursor = {
+    public static let touchCursor: NSCursor = {
         let size = NSSize(width: 26, height: 26)
         let image = NSImage(size: size, flipped: false) { rect in
             let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 3, dy: 3))
@@ -664,7 +702,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         if model.live.hint != text { model.live.hint = text }
     }
 
-    private func hintText(_ model: AppModel) -> String {
+    private func hintText(_ model: any SimulatorStageHost) -> String {
         if model.controller == nil { return "" }
         if model.ax.picking { return String(localized: "화면에서 선택: 클릭해 접근성 요소 고르기 · 터치는 보내지 않음 · Esc: 종료") }
         let touching = model.live.touches.count
@@ -698,7 +736,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     // MARK: Mouse
 
-    override func flagsChanged(with event: NSEvent) {
+    public override func flagsChanged(with event: NSEvent) {
         flags = event.modifierFlags.intersection([.shift, .option, .command, .control])
         refreshOverlay()
         updateHint()
@@ -720,7 +758,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) {
+    public override func mouseMoved(with event: NSEvent) {
         guard let model else { return }
         flags = event.modifierFlags.intersection([.shift, .option, .command, .control])
         model.syncForwardedModifiers(event.modifierFlags)
@@ -735,7 +773,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
                 && flags.isDisjoint(with: [.control, .option, .shift]) && model.directFingers == 1
                 ? mapping.edge(forFramebuffer: fb) : nil
             if model.live.hoverEdge != edge { model.live.hoverEdge = edge }
-            // Vision Pro: 마우스를 올린 곳으로 시선을 옮긴다(강조 효과, 누르기 전 시선 머무르기). 화면에서 선택 중에는 보내지 않는다.
             if !picking && model.family == .vision && model.pointerMode == .touch { model.visionHover(fb) }
         } else {
             setHoverIfMoved(nil, on: model.live)
@@ -751,14 +788,14 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         }
     }
 
-    override func mouseExited(with event: NSEvent) {
+    public override func mouseExited(with event: NSEvent) {
         mouseInView = nil
         model?.live.hover = nil
         model?.live.hoverEdge = nil
         refreshOverlay()
     }
 
-    override func mouseDown(with event: NSEvent) {
+    public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard let model, model.controller != nil, !model.isRunning else { return }
         flags = event.modifierFlags.intersection([.shift, .option, .command, .control])
@@ -768,7 +805,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         dragMoved = false
         downEdge = nil
 
-        // 화면에서 선택: 클릭한 곳의 접근성 요소만 고른다. 터치·버튼·임대 모두 보내거나 잡지 않는다.
         if model.ax.picking {
             action = .none
             let display = mapping.displayPoint(view: view)
@@ -848,12 +884,10 @@ final class ScreenNSView: NSView, NSMenuDelegate {
             }
             let count = model.directFingers
             action = .row(count: count)
-            // 화면 가장자리 바로 안쪽이나 바깥 여백에서 누르면 시스템 엣지 제스처가 될 수 있다. ⌃를 누르면 끈다.
             if count == 1 && model.edgeGestures && !flags.contains(.control) {
                 downEdge = mapping.edge(forFramebuffer: toFB(inside))
             }
             if downEdge != nil {
-                // 끌기 시작할 때까지 기다린다. 길게 누르면(0.3초) 보통 터치로 시작한다.
                 pendingEdgeStart = (inside, view, count)
                 pendingEdgeTimer?.invalidate()
                 let timer = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in
@@ -883,10 +917,9 @@ final class ScreenNSView: NSView, NSMenuDelegate {
             if case .visionTwoHand = action { model.live.touches = visionTwoHandPoints(anchor: inside, cursor: inside) }
             return
         }
-        action = model.visionPinch(.began, at: toFB(inside)) ? .visionPinch : .none
+        action = model.visionPinch(.began, at: toFB(inside), twoHanded: false) ? .visionPinch : .none
     }
 
-    /// ⌥ 양손 핀치: 커서가 오른손, 누른 곳을 사이에 두고 왼손이 반대편. 처음에는 손 사이가 가로로 visionHandSpan.
     private static let visionHandSpan = 0.08
 
     private func visionTwoHandVector(anchor: NPoint, cursor: NPoint) -> (dx: Double, dy: Double) {
@@ -907,7 +940,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         } else if model.pins.count < 10 {
             model.pins.append(toFB(inside))
             action = .movePin(index: model.pins.count - 1)
-            dragMoved = true // 새로 놓은 손가락은 놓자마자 지우지 않는다.
+            dragMoved = true
         } else {
             action = .none
             model.showToast(String(localized: "손가락은 10개까지 놓을 수 있습니다"), error: true)
@@ -915,7 +948,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         refreshOverlay()
     }
 
-    override func mouseDragged(with event: NSEvent) {
+    public override func mouseDragged(with event: NSEvent) {
         guard let model else { return }
         let view = convert(event.locationInWindow, from: nil)
         mouseInView = view
@@ -956,25 +989,23 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         case .pinsPlusCursor(let base):
             send(.moved, base + [toFB(display)])
         case .visionPinch:
-            model.visionPinch(.moved, at: toFB(clamped(display)))
+            model.visionPinch(.moved, at: toFB(clamped(display)), twoHanded: false)
         case .visionTwoHand(let anchor):
             let v = visionTwoHandVector(anchor: anchor, cursor: display)
             let scale = max(0.1, hypot(v.dx, v.dy) / Self.visionHandSpan)
             model.visionTwoHand(VisionTwoHandChange(scale: scale, rotation: atan2(v.dy, v.dx) * 180 / .pi))
             model.live.touches = visionTwoHandPoints(anchor: anchor, cursor: display)
         case .visionCamera(let start, let camera, let pan):
-            // 뷰 좌표는 위가 +y이므로 아래로 끈 거리는 start.y - view.y.
             let isFlipped = self.isFlipped
             model.visionCameraDrag(from: camera, dx: view.x - start.x, dy: isFlipped ? view.y - start.y : start.y - view.y, pan: pan)
         }
         model.live.hover = isOnScreen(display) ? mapping.toFramebuffer(display: display) : nil
     }
 
-    override func mouseUp(with event: NSEvent) {
+    public override func mouseUp(with event: NSEvent) {
         finishAction(at: displayPoint(event))
     }
 
-    /// 기다리던 가장자리 터치를 보낸다. asEdge가 false면 엣지 제스처 표시 없이 보통 터치로 보낸다.
     private func startPendingTouch(asEdge: Bool) {
         pendingEdgeTimer?.invalidate()
         pendingEdgeTimer = nil
@@ -986,7 +1017,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     private func finishAction(at display: NPoint) {
         guard let model else { return }
-        // 끌지 않고 뗀 가장자리 터치는 보통 탭이다. 누른 자리에서 시작하고 뗀다.
         var display = display
         if let pending = pendingEdgeStart {
             display = pending.display
@@ -1000,7 +1030,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
             pressedInputs.remove(input.name)
             needsLayout = true
         case .movePin(let index):
-            // 움직이지 않고 클릭만 했으면 그 손가락을 뺀다.
             if !dragMoved, index < model.pins.count { model.pins.remove(at: index) }
         case .row(let count):
             send(.ended, row(around: display, count: count))
@@ -1009,7 +1038,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         case .pinsTranslate, .pinsTransform, .pinsPlusCursor:
             send(.ended, model.live.touches.isEmpty ? model.pins : model.live.touches)
         case .visionPinch, .visionTwoHand:
-            model.visionPinch(.ended, at: toFB(clamped(display)))
+            model.visionPinch(.ended, at: toFB(clamped(display)), twoHanded: false)
         case .visionCamera:
             break
         }
@@ -1055,7 +1084,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     private var menuPoint: NPoint?
 
-    override func menu(for event: NSEvent) -> NSMenu? {
+    public override func menu(for event: NSEvent) -> NSMenu? {
         guard let model, model.controller != nil else { return nil }
         let display = displayPoint(event)
         guard isOnScreen(display) else { return nil }
@@ -1096,7 +1125,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         spec.taps = taps
         spec.fingers = model.pins.isEmpty ? model.directFingers : 1
         if !model.pins.isEmpty {
-            // 고정 손가락이 있으면 그 배치 그대로 누른다.
             let pins = model.pins
             let hold = kind == .longPress ? 1.0 : 0.06
             var seq = TouchSequence()
@@ -1119,7 +1147,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         guard let p = menuPoint else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(String(format: "%.3f %.3f", p.x, p.y), forType: .string)
-        model?.showToast(String(localized: "좌표를 복사했습니다"))
+        model?.showToast(String(localized: "좌표를 복사했습니다"), error: false)
     }
 
     // MARK: Trackpad → 2손가락
@@ -1135,7 +1163,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     private func trackpadUpdate(phase: NSEvent.Phase, location: NPoint) {
         guard let model, model.controller != nil, model.pointerMode == .touch, !model.isRunning else { return }
-        // 화면에서 선택 중에는 새 터치를 시작하지 않는다(이미 누른 손가락은 끝까지 뗀다).
         if model.ax.picking && !trackpadActive { return }
         if phase.contains(.began) && !trackpadActive {
             trackpadActive = true
@@ -1152,14 +1179,14 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         }
     }
 
-    override func magnify(with event: NSEvent) {
+    public override func magnify(with event: NSEvent) {
         if trackpadActive {
             trackpadRadius = min(0.7, max(0.02, trackpadRadius * (1 + Double(event.magnification))))
         }
         trackpadUpdate(phase: event.phase, location: displayPoint(event))
     }
 
-    override func rotate(with event: NSEvent) {
+    public override func rotate(with event: NSEvent) {
         if trackpadActive {
             trackpadAngle -= Double(event.rotation) * .pi / 180
         }
@@ -1167,10 +1194,9 @@ final class ScreenNSView: NSView, NSMenuDelegate {
     }
 
     /// 트랙패드 두 손가락 스크롤·마우스 휠을 한 손가락 드래그로 바꾼다.
-    override func scrollWheel(with event: NSEvent) {
+    public override func scrollWheel(with event: NSEvent) {
         guard let model, model.controller != nil, model.pointerMode == .touch, !model.isRunning, !model.ax.picking else { return }
         if !event.momentumPhase.isEmpty { return }
-        // Watch·Vision Pro: 스크롤을 디지털 크라운 회전으로 보낸다.
         if model.family == .watch || model.family == .vision {
             let unit = event.hasPreciseScrollingDeltas ? 12.0 : 1.0
             crownAccumulator += Double(event.scrollingDeltaY) / unit
@@ -1185,8 +1211,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         let dx = Double(event.scrollingDeltaX) * factor / Double(max(1, mapping.rect.width))
         let dy = Double(event.scrollingDeltaY) * factor / Double(max(1, mapping.rect.height))
         if event.phase.isEmpty {
-            // 마우스 휠: 칸마다 같은 손가락의 목표 위치를 옮기고, 손가락은 프레임마다 목표를 따라간다.
-            // 한 칸을 한 번에 옮기면 기기가 손가락이 순간 이동한 것으로 보고 팬 이동을 0으로 끝낸다.
             if scrollPoint == nil {
                 let p = clamped(displayPoint(event))
                 scrollPoint = p
@@ -1219,7 +1243,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         }
     }
 
-    /// 휠 목표를 따라 손가락을 한 프레임(60Hz)마다 옮긴다. 시뮬레이터 터치 인코더가 16ms보다 촘촘한 이동을 버리므로 맞춘다. 목표에 닿고 휠이 0.15초 멈추면 뗀다.
     private func startWheelFollow() {
         scrollWatchdog?.invalidate()
         scrollWatchdog = nil
@@ -1248,7 +1271,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
             return
         }
         wheelIdleSince = nil
-        // 남은 거리의 35%씩, 한 프레임에 최소 0.006(화면 비율)만큼 다가간다.
         let step = min(distance, max(distance * 0.35, 0.006))
         let next = NPoint(p.x + gap.x / distance * step, p.y + gap.y / distance * step)
         scrollPoint = next
@@ -1262,7 +1284,6 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         wheelIdleSince = nil
     }
 
-    /// 스크롤 끝 신호가 오지 않으면(창 밖으로 나가는 등) 손가락이 눌린 채 남지 않게 떼어 준다.
     private func armScrollWatchdog(after interval: TimeInterval = 0.6) {
         scrollWatchdog?.invalidate()
         scrollWatchdog = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
@@ -1276,13 +1297,11 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 
     // MARK: Keyboard
 
-    override func keyDown(with event: NSEvent) {
-        // 화면에서 선택 중: Esc는 선택을 끝내고 보통 입력으로 돌아간다. 다른 키도 기기로 보내지 않는다.
+    public override func keyDown(with event: NSEvent) {
         if let model, model.ax.picking {
             if event.keyCode == 53 { model.ax.picking = false } else { super.keyDown(with: event) }
             return
         }
-        // Esc: 고정 손가락이 있으면 지운다(기기로 보내지 않음).
         if event.keyCode == 53, let model, !model.pins.isEmpty {
             model.clearPins()
             return
@@ -1290,7 +1309,7 @@ final class ScreenNSView: NSView, NSMenuDelegate {
         if !forwardKey(event) { super.keyDown(with: event) }
     }
 
-    override func keyUp(with event: NSEvent) {
+    public override func keyUp(with event: NSEvent) {
         if model?.ax.picking == true { super.keyUp(with: event); return }
         if !forwardKey(event) { super.keyUp(with: event) }
     }
@@ -1301,23 +1320,23 @@ final class ScreenNSView: NSView, NSMenuDelegate {
 }
 
 /// 손가락, 궤적, 고정 손가락, 미리보기, 제스처 경로, 가장자리 힌트를 그리는 오버레이.
-final class OverlayView: NSView {
-    var mapping = DisplayMapping(rect: .zero, rotation: 0, framebufferAspect: 2.17)
-    weak var model: AppModel?
-    var ghosts: [NPoint] = []
+public final class OverlayView: NSView {
+    public var mapping = DisplayMapping(rect: .zero, rotation: 0, framebufferAspect: 2.17)
+    public weak var model: (any SimulatorStageHost)?
+    public var ghosts: [NPoint] = []
 
     private var trails: [[NPoint]] = []
     private var fadeStart: Date?
     private var fadeTimer: Timer?
 
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    public override var isFlipped: Bool { true }
+    public override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    static let palette: [NSColor] = [.systemBlue, .systemPink, .systemGreen, .systemOrange, .systemPurple,
-                                     .systemTeal, .systemRed, .systemYellow, .systemIndigo, .systemBrown]
+    public static let palette: [NSColor] = [.systemBlue, .systemPink, .systemGreen, .systemOrange, .systemPurple,
+                                             .systemTeal, .systemRed, .systemYellow, .systemIndigo, .systemBrown]
 
     /// 손가락 위치가 바뀔 때마다 궤적을 쌓고, 모두 떼면 서서히 지운다.
-    func recordTouches(_ points: [NPoint]) {
+    public func recordTouches(_ points: [NPoint]) {
         if points.isEmpty {
             if !trails.isEmpty && fadeStart == nil {
                 fadeStart = Date()
@@ -1347,7 +1366,7 @@ final class OverlayView: NSView {
         needsDisplay = true
     }
 
-    override func draw(_ dirtyRect: NSRect) {
+    public override func draw(_ dirtyRect: NSRect) {
         guard let model, model.controller != nil, let ctx = NSGraphicsContext.current?.cgContext else { return }
         let touching = !model.live.touches.isEmpty
 
@@ -1355,7 +1374,6 @@ final class OverlayView: NSView {
 
         if let edge = model.live.hoverEdge, !touching { drawEdgeHint(ctx, edge: edge) }
 
-        // 제스처 미리보기: 위치 지정 도구일 때, 또는 제스처 설정을 바꾼 직후 잠깐만 보여 준다.
         if !model.isRunning && !touching && (model.pointerMode == .pick || model.previewFlash) {
             drawPlan(ctx, model: model)
         }
@@ -1374,10 +1392,8 @@ final class OverlayView: NSView {
 
     // MARK: 접근성 안내선(읽기 전용 표시)
 
-    /// 번호 상자 자리 캐시. 마우스가 움직일 때마다 수백 개 번호표 자리를 다시 계산하지 않는다.
     private var guideCache: (key: String, boxes: [(CGRect, SimulatorAXGuideSwatch)], badges: [(CGRect, Int, SimulatorAXGuideSwatch)])?
 
-    /// 기기 화면 포인트 사각형(세로 화면 기준)을 뷰 사각형으로. 회전을 따라 두 모서리를 옮겨 감싼다.
     private func viewRect(_ frame: CGRect, screen: CGSize) -> CGRect? {
         guard screen.width > 0, screen.height > 0 else { return nil }
         let a = mapping.viewPoint(framebuffer: NPoint(frame.minX / screen.width, frame.minY / screen.height))
@@ -1390,14 +1406,12 @@ final class OverlayView: NSView {
         let screen = inspection.snapshot.screenSize
         ctx.saveGState()
         defer { ctx.restoreGState() }
-        // 미러 바깥으로 번지지 않게 화면 사각형으로 자른다.
         ctx.clip(to: mapping.rect)
 
         if ax.showGrid, ax.gridStep > 0, screen.width > 0, screen.height > 0 {
             let step = max(4, ax.gridStep, Double(max(screen.width, screen.height)) / 200)
             ctx.setLineWidth(1)
             for pass in 0..<2 {
-                // 어두운 선 위에 밝은 선을 겹쳐 어떤 앱 화면에서도 보이게 한다.
                 ctx.setStrokeColor(pass == 0 ? NSColor.black.withAlphaComponent(0.35).cgColor : NSColor.white.withAlphaComponent(0.45).cgColor)
                 ctx.setLineDash(phase: 0, lengths: pass == 0 ? [] : [2, 2])
                 var x = step
@@ -1433,7 +1447,6 @@ final class OverlayView: NSView {
                     sizes.append(CGSize(width: ceil(size.width) + 6, height: ceil(size.height) + 2))
                     meta.append((e.index, swatch))
                 }
-                // 번호표끼리 가리지 않게 미러 화면 안에서 비켜 놓는다(GestureKit 렌더러와 같은 배치).
                 let rects = SimulatorAXGuideRenderer.layoutBadges(anchors: anchors, sizes: sizes, canvas: mapping.rect.size, gap: 1)
                 let badges = zip(rects, meta).map { (r, m) in (r.offsetBy(dx: mapping.rect.minX, dy: mapping.rect.minY), m.0, m.1) }
                 guideCache = (key, boxes, badges)
@@ -1441,14 +1454,14 @@ final class OverlayView: NSView {
             if let cache = guideCache {
                 ctx.setLineWidth(1)
                 for (r, swatch) in cache.boxes {
-                    ctx.setStrokeColor(swatch.fill.nsColor.withAlphaComponent(0.9).cgColor)
+                    ctx.setStrokeColor(swatch.fill.stageNSColor.withAlphaComponent(0.9).cgColor)
                     ctx.stroke(r.insetBy(dx: 0.5, dy: 0.5))
                 }
                 let font = NSFont.systemFont(ofSize: 10, weight: .bold)
                 for (r, index, swatch) in cache.badges {
-                    ctx.setFillColor(swatch.fill.nsColor.cgColor)
+                    ctx.setFillColor(swatch.fill.stageNSColor.cgColor)
                     ctx.fill(r)
-                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: swatch.label.nsColor]
+                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: swatch.label.stageNSColor]
                     let text = "\(index)" as NSString
                     let size = text.size(withAttributes: attrs)
                     text.draw(at: CGPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2), withAttributes: attrs)
@@ -1456,7 +1469,6 @@ final class OverlayView: NSView {
             }
         }
 
-        // 화면에서 선택 중: 커서 아래 후보를 점선으로(아직 고르지 않음).
         if ax.picking, let hover, screen.width > 0, screen.height > 0,
            let candidate = inspection.snapshot.hitCandidates(at: CGPoint(x: hover.x * screen.width, y: hover.y * screen.height)).first,
            candidate.index != ax.selectedIndex, let r = viewRect(candidate.frame, screen: screen) {
@@ -1467,9 +1479,8 @@ final class OverlayView: NSView {
             ctx.setLineDash(phase: 0, lengths: [])
         }
 
-        // 고른 요소: 강조색 점선 + 바깥 어두운 테두리(색 말고 선 모양으로도 구분된다).
         if let selected = ax.selected, let r = viewRect(selected.frame, screen: screen) {
-            let accent = ThemeStore.drawing.accentNSColor
+            let accent = StageAppearance.current.accentNSColor
             ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
             ctx.setLineWidth(4)
             ctx.stroke(r.insetBy(dx: -1, dy: -1))
@@ -1481,19 +1492,18 @@ final class OverlayView: NSView {
         }
     }
 
-    /// 손가락 뒤를 짧게 따라오다 사라지는 꼬리. 최근 위치 몇 개만 그린다.
     private func drawTrails(_ ctx: CGContext) {
         let fade = fadeStart.map { max(0, 1 - Date().timeIntervalSince($0) / 0.35) } ?? 1
         guard fade > 0 else { return }
+        let touchColor = StageAppearance.current.touchMarkColor
         ctx.saveGState()
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         for trail in trails where trail.count > 1 {
             let tail = Array(trail.suffix(14)).map { mapping.viewPoint(framebuffer: $0) }
-            // 꼬리 끝으로 갈수록 가늘고 흐리게
             for i in 1..<tail.count {
                 let t = CGFloat(i) / CGFloat(tail.count - 1)
-                ctx.setStrokeColor((ThemeStore.drawing.touchMarkColor ?? .white).withAlphaComponent(0.75 * t * fade).cgColor)
+                ctx.setStrokeColor((touchColor ?? .white).withAlphaComponent(0.75 * t * fade).cgColor)
                 ctx.setLineWidth(2 + 8 * t)
                 ctx.move(to: tail[i - 1])
                 ctx.addLine(to: tail[i])
@@ -1503,17 +1513,17 @@ final class OverlayView: NSView {
         ctx.restoreGState()
     }
 
-    /// 닿아 있는 손가락: Simulator처럼 흰 반투명 원에 번호.
     private func drawTouch(_ ctx: CGContext, at p: NPoint, index: Int) {
         let v = mapping.viewPoint(framebuffer: p)
         let r: CGFloat = 20
         let rect = CGRect(x: v.x - r, y: v.y - r, width: r * 2, height: r * 2)
+        let touchColor = StageAppearance.current.touchMarkColor
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 6, color: NSColor.black.withAlphaComponent(0.35).cgColor)
-        ctx.setFillColor((ThemeStore.drawing.touchMarkColor?.withAlphaComponent(0.4) ?? NSColor.white.withAlphaComponent(0.55)).cgColor)
+        ctx.setFillColor((touchColor?.withAlphaComponent(0.4) ?? NSColor.white.withAlphaComponent(0.55)).cgColor)
         ctx.fillEllipse(in: rect)
         ctx.restoreGState()
-        ctx.setStrokeColor((ThemeStore.drawing.touchMarkColor ?? NSColor.black.withAlphaComponent(0.25)).cgColor)
+        ctx.setStrokeColor((touchColor ?? NSColor.black.withAlphaComponent(0.25)).cgColor)
         ctx.setLineWidth(1)
         ctx.strokeEllipse(in: rect.insetBy(dx: 0.5, dy: 0.5))
         if model?.live.touches.count ?? 0 > 1 {
@@ -1521,10 +1531,9 @@ final class OverlayView: NSView {
         }
     }
 
-    /// 고정해 둔 손가락: 강조색 테두리와 번호 배지.
     private func drawPin(_ ctx: CGContext, at p: NPoint, index: Int) {
         let v = mapping.viewPoint(framebuffer: p)
-        let accent = ThemeStore.drawing.accentNSColor
+        let accent = StageAppearance.current.accentNSColor
         let r: CGFloat = 19
         let rect = CGRect(x: v.x - r, y: v.y - r, width: r * 2, height: r * 2)
         ctx.saveGState()
@@ -1541,7 +1550,6 @@ final class OverlayView: NSView {
         drawLabel("\(index + 1)", at: CGPoint(x: badge.midX, y: badge.midY), color: .white, size: 10)
     }
 
-    /// 누르면 닿을 위치(미리보기): 흰 점선 원.
     private func drawGhost(_ ctx: CGContext, at p: NPoint) {
         let v = mapping.viewPoint(framebuffer: p)
         let r: CGFloat = 18
@@ -1570,10 +1578,11 @@ final class OverlayView: NSView {
         case .left: (a, b) = (NPoint(0.004, 0.25), NPoint(0.004, 0.75))
         case .right: (a, b) = (NPoint(0.996, 0.25), NPoint(0.996, 0.75))
         }
+        let accent = StageAppearance.current.accentNSColor
         ctx.saveGState()
         ctx.setLineCap(.round)
-        ctx.setStrokeColor(ThemeStore.drawing.accentNSColor.withAlphaComponent(0.9).cgColor)
-        ctx.setShadow(offset: .zero, blur: 12, color: ThemeStore.drawing.accentNSColor.cgColor)
+        ctx.setStrokeColor(accent.withAlphaComponent(0.9).cgColor)
+        ctx.setShadow(offset: .zero, blur: 12, color: accent.cgColor)
         ctx.setLineWidth(6)
         ctx.move(to: mapping.viewPoint(framebuffer: a))
         ctx.addLine(to: mapping.viewPoint(framebuffer: b))
@@ -1581,9 +1590,8 @@ final class OverlayView: NSView {
         ctx.restoreGState()
     }
 
-    /// 인스펙터에서 고른 제스처가 어디서 어디로 움직일지 보여 준다(강조색 점선 경로와 시작·끝 라벨).
-    private func drawPlan(_ ctx: CGContext, model: AppModel) {
-        let accent = ThemeStore.drawing.accentNSColor
+    private func drawPlan(_ ctx: CGContext, model: any SimulatorStageHost) {
+        let accent = StageAppearance.current.accentNSColor
         ctx.saveGState()
         ctx.setShadow(offset: .zero, blur: 3, color: NSColor.black.withAlphaComponent(0.45).cgColor)
         for stroke in model.preview.strokes {
@@ -1629,30 +1637,33 @@ final class OverlayView: NSView {
         ctx.fillPath()
     }
 
-    /// 강조색 캡슐 라벨("시작", "끝").
     private func drawTag(at p: NPoint, text: String, offsetY: CGFloat) {
         let v = mapping.viewPoint(framebuffer: p)
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.white]
         let size = (text as NSString).size(withAttributes: attrs)
         let rect = CGRect(x: v.x - size.width / 2 - 8, y: v.y + offsetY - size.height / 2 - 3, width: size.width + 16, height: size.height + 6)
         let path = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
-        ThemeStore.drawing.accentNSColor.setFill()
+        StageAppearance.current.accentNSColor.setFill()
         path.fill()
         (text as NSString).draw(at: CGPoint(x: rect.minX + 8, y: rect.minY + 3), withAttributes: attrs)
     }
 }
 
-struct ScreenView: NSViewRepresentable {
-    @ObservedObject var model: AppModel
+public struct ScreenView<Host: SimulatorStageHost>: NSViewRepresentable {
+    @ObservedObject public var model: Host
 
-    func makeNSView(context: Context) -> ScreenNSView {
+    public init(model: Host) {
+        self.model = model
+    }
+
+    public func makeNSView(context: Context) -> ScreenNSView {
         let view = ScreenNSView(frame: .zero)
         view.model = model
         view.attach(model.controller)
         return view
     }
 
-    func updateNSView(_ view: ScreenNSView, context: Context) {
+    public func updateNSView(_ view: ScreenNSView, context: Context) {
         view.model = model
         view.attach(model.controller)
         view.updateGeometry()

@@ -1,17 +1,23 @@
 import SwiftUI
+import AppKit
 import GestureKit
 
+public typealias FoldBar<Host: SimulatorStageHost> = FoldControls<Host>
+
 /// 접는 기기(iPhone Duo) 조작: 접힘 상태 세 가지와 힌지 각도. 기기 아래 조작 바 안에 다른 버튼과 같은 규격으로 들어간다.
-struct FoldControls: View {
-    @Environment(\.theme) private var theme
-    @EnvironmentObject var model: AppModel
+public struct FoldControls<Host: SimulatorStageHost>: View {
+    @ObservedObject public var model: Host
     @State private var angle: Double = 180
     @State private var editing = false
     @State private var showAngle = false
 
+    public init(model: Host) {
+        self.model = model
+    }
+
     private var current: HingePosture? { model.hingePosition.map { HingePosture(position: $0) } }
 
-    var body: some View {
+    public var body: some View {
         Group {
             ForEach(HingePosture.allCases) { posture in
                 postureButton(posture)
@@ -29,7 +35,7 @@ struct FoldControls: View {
             .help("힌지 각도")
             .accessibilityLabel(model.hingePosition == nil ? Text("힌지 각도 모름") : Text("힌지 각도 \(Int(angle))도"))
             .popover(isPresented: $showAngle, arrowEdge: .top) {
-                HingeAnglePanel(angle: $angle, editing: $editing)
+                HingeAnglePanel(model: model, angle: $angle, editing: $editing)
             }
         }
         .onAppear { if let value = model.hingePosition { angle = value * 180 } }
@@ -40,6 +46,7 @@ struct FoldControls: View {
 
     private func postureButton(_ posture: HingePosture) -> some View {
         let selected = current == posture
+        let accent = Color(nsColor: StageAppearance.current.accentNSColor)
         return Button {
             angle = posture.position * 180
             model.setHinge(posture.position)
@@ -50,14 +57,13 @@ struct FoldControls: View {
                 .frame(width: 32, height: 28)
                 .background {
                     if selected {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(theme.accent.opacity(0.14))
+                        RoundedRectangle(cornerRadius: 7, style: .continuous).fill(accent.opacity(0.14))
                     }
                 }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        // 선택 안 된 것은 옆 버튼들과 같은 버튼 기본 색을 따른다.
-        .foregroundStyle(selected ? AnyShapeStyle(theme.accent) : AnyShapeStyle(.secondary))
+        .foregroundStyle(selected ? AnyShapeStyle(accent) : AnyShapeStyle(.secondary))
         .help(posture.help)
         .accessibilityLabel(Text(posture.label))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -65,12 +71,18 @@ struct FoldControls: View {
 }
 
 /// 힌지 각도 팝오버 내용: 각도 슬라이더, 켜진 화면, 설명.
-struct HingeAnglePanel: View {
-    @EnvironmentObject var model: AppModel
-    @Binding var angle: Double
-    @Binding var editing: Bool
+public struct HingeAnglePanel<Host: SimulatorStageHost>: View {
+    @ObservedObject public var model: Host
+    @Binding public var angle: Double
+    @Binding public var editing: Bool
 
-    var body: some View {
+    public init(model: Host, angle: Binding<Double>, editing: Binding<Bool>) {
+        self.model = model
+        self._angle = angle
+        self._editing = editing
+    }
+
+    public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("힌지 각도").font(.headline)
@@ -79,7 +91,6 @@ struct HingeAnglePanel: View {
             }
             HStack(spacing: 8) {
                 Text("0°").font(.caption).foregroundStyle(.secondary)
-                // step을 주면 5°마다 눈금 37개가 촘촘히 그려진다. 눈금 없이 5° 단위로 맞춘다.
                 Slider(value: Binding(get: { angle }, set: { angle = ($0 / 5).rounded() * 5 }), in: 0...180) { isEditing in
                     editing = isEditing
                     if !isEditing { model.setHinge(angle / 180) }
@@ -105,7 +116,7 @@ struct HingeAnglePanel: View {
     }
 }
 
-extension HingePosture {
+public extension HingePosture {
     var help: String {
         switch self {
         case .closed: return String(localized: "닫힘: 바깥 화면 (⌃⌘1)")
@@ -124,22 +135,24 @@ extension HingePosture {
 }
 
 /// 접힘 상태 아이콘. 닫힘은 한 장, 반쯤 펼침은 가운데 접힌 두 장을 앞에서 본 모습, 펼침은 접는 선이 있는 넓은 한 장.
-struct FoldPostureIcon: Shape {
-    let posture: HingePosture
+public struct FoldPostureIcon: Shape {
+    public let posture: HingePosture
 
-    func path(in rect: CGRect) -> Path {
+    public init(posture: HingePosture) {
+        self.posture = posture
+    }
+
+    public func path(in rect: CGRect) -> Path {
         let h = rect.height, mid = rect.midX
         var p = Path()
         switch posture {
         case .closed:
-            // 접힌 기기: 바깥 화면 한 장(세로).
             let w = h * 0.72
             let r = CGRect(x: mid - w / 2, y: rect.minY, width: w, height: h)
             p.addRoundedRect(in: r, cornerSize: CGSize(width: 2.6, height: 2.6), style: .continuous)
             p.move(to: CGPoint(x: mid - w * 0.18, y: r.maxY - 2.6))
             p.addLine(to: CGPoint(x: mid + w * 0.18, y: r.maxY - 2.6))
         case .book:
-            // 반쯤 펼친 책: 바깥쪽 모서리는 멀어져 짧아 보이고, 접는 선이 가장 길다.
             let half = rect.width * 0.42, inset = h * 0.16
             let left = mid - half, right = mid + half
             p.move(to: CGPoint(x: mid, y: rect.minY))
@@ -152,7 +165,6 @@ struct FoldPostureIcon: Shape {
             p.move(to: CGPoint(x: mid, y: rect.minY))
             p.addLine(to: CGPoint(x: mid, y: rect.maxY))
         case .open:
-            // 다 펼친 기기: 넓은 한 장과 가운데 접는 선(점선처럼 짧게).
             let w = rect.width
             let r = CGRect(x: mid - w / 2, y: rect.minY + h * 0.06, width: w, height: h * 0.88)
             p.addRoundedRect(in: r, cornerSize: CGSize(width: 2.6, height: 2.6), style: .continuous)

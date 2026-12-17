@@ -1,29 +1,30 @@
 import Foundation
+import Combine
 import GestureKit
 
-// Apple Vision Pro 입력을 앱에서 쓰기 위한 모델 API.
+// Apple Vision Pro 입력을 스테이지 뷰와 호스트 모델에서 쓰기 위한 API.
 // - 화면 클릭 = 그곳을 보고 집기, 드래그 = 집은 채 끌기, ⌥ 드래그 = 양손 핀치(확대·회전), ⌘ 드래그 = 시점 궤도 회전,
-//   ⌘⌥ 드래그 = 시점 이동. 스크롤은 그대로 디지털 크라운.
+//   ⌘⌥ 드래그 = 시점 이동. 스크롤은 디지털 크라운.
 // - 시점(머리 자세)은 기기별 파일에 남아 gesturectl과 함께 쓴다(VisionCameraStore).
 
 /// 컨트롤러 하나의 Vision 입력을 순서대로 보내는 큐. 마우스 이동이 전송보다 빠르면 중간 이동은 합친다.
-final class VisionDriver: @unchecked Sendable {
-    let input: VisionInput
-    private let queue = DispatchQueue(label: "gesturehub.vision", qos: .userInitiated)
+public final class VisionDriver: @unchecked Sendable {
+    public let input: VisionInput
+    private let queue = DispatchQueue(label: "gesturestagekit.vision", qos: .userInitiated)
     private let lock = NSLock()
     private var pendingHover: NPoint?
     private var pendingMove: (() throws -> Void)?
     private var draining = false
-    var onError: ((Error) -> Void)?
+    public var onError: ((Error) -> Void)?
     /// 시점이 바뀌면 메인 스레드에서 부른다.
-    var onCameraChange: (() -> Void)?
+    public var onCameraChange: (() -> Void)?
 
-    init(input: VisionInput) {
+    public init(input: VisionInput) {
         self.input = input
     }
 
     /// 시선만 옮긴다(합쳐서 보낸다).
-    func hover(_ point: NPoint) {
+    public func hover(_ point: NPoint) {
         lock.lock()
         pendingHover = point
         let schedule = !draining
@@ -33,7 +34,7 @@ final class VisionDriver: @unchecked Sendable {
     }
 
     /// 손 이동·양손 변형처럼 마지막 값만 의미 있는 연속 입력.
-    func move(_ work: @escaping () throws -> Void) {
+    public func move(_ work: @escaping () throws -> Void) {
         lock.lock()
         pendingMove = work
         let schedule = !draining
@@ -43,7 +44,7 @@ final class VisionDriver: @unchecked Sendable {
     }
 
     /// 순서가 중요한 입력(집기 시작·놓기, 시점 바꾸기).
-    func perform(cameraChanged: Bool = false, _ work: @escaping () throws -> Void) {
+    public func perform(cameraChanged: Bool = false, _ work: @escaping () throws -> Void) {
         queue.async {
             self.drain()
             self.run(work)
@@ -76,16 +77,19 @@ private enum VisionDrivers {
 }
 
 /// 화면 드래그로 양손 핀치를 할 때의 변형.
-struct VisionTwoHandChange {
-    var scale: Double
+public struct VisionTwoHandChange: Equatable, Sendable {
+    public var scale: Double
     /// 도. 양수 = 시계 방향.
-    var rotation: Double
+    public var rotation: Double
+
+    public init(scale: Double, rotation: Double) {
+        self.scale = scale
+        self.rotation = rotation
+    }
 }
 
 @MainActor
-extension AppModel {
-    // MARK: 상태
-
+public extension SimulatorStageHost {
     /// 지금 기기가 Vision Pro이고 시선·손 입력을 보낼 수 있으면 그 드라이버.
     var visionDriver: VisionDriver? {
         guard family == .vision, let controller else { return nil }
@@ -95,10 +99,9 @@ extension AppModel {
         input.dragStyle = visionDragStyle
         let driver = VisionDriver(input: input)
         driver.onError = { [weak self] error in
-            DispatchQueue.main.async { self?.report(error) }
+            DispatchQueue.main.async { self?.reportStageError(error) }
         }
-        driver.onCameraChange = { [weak self] in self?.objectWillChange.send() }
-        // 다른 기기의 드라이버는 정리한다(컨트롤러가 바뀌면 이전 것은 쓰지 않는다).
+        driver.onCameraChange = { [weak self] in self?.notifyStageObjectWillChange() }
         VisionDrivers.byController = [key: driver]
         return driver
     }
@@ -117,11 +120,9 @@ extension AppModel {
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: "visionDragStyle")
             visionDriver?.input.dragStyle = newValue
-            objectWillChange.send()
+            notifyStageObjectWillChange()
         }
     }
-
-    // MARK: 화면 입력(ScreenView)
 
     /// 마우스를 올린 곳으로 시선을 옮긴다. 사람이 최근에 이 기기를 조작했을 때만 보낸다(임대를 새로 잡지 않는다).
     func visionHover(_ point: NPoint) {
@@ -136,7 +137,7 @@ extension AppModel {
         guard !isRunning, let driver = visionDriver, let controller else { return false }
         switch phase {
         case .began:
-            guard claimInput() else { return false }
+            guard claimStageInput() else { return false }
             VisionDrivers.claimedAt[ObjectIdentifier(controller)] = Date()
             driver.perform { try driver.input.pinchBegan(at: point, twoHanded: twoHanded) }
             live.touches = twoHanded ? [point, point] : [point]
@@ -156,8 +157,6 @@ extension AppModel {
         guard let driver = visionDriver, !live.touches.isEmpty else { return }
         driver.move { try driver.input.twoHandMoved(scale: change.scale, rotation: change.rotation) }
     }
-
-    // MARK: 시점(인스펙터·메뉴에서 쓴다)
 
     /// 시점을 처음으로.
     func visionResetCamera() {
@@ -186,7 +185,7 @@ extension AppModel {
 
     private func visionCameraChange(_ work: @escaping (VisionInput) throws -> Void) {
         guard !isRunning, let driver = visionDriver, let controller else { return }
-        guard claimInput() else { return }
+        guard claimStageInput() else { return }
         VisionDrivers.claimedAt[ObjectIdentifier(controller)] = Date()
         driver.perform(cameraChanged: true) { try work(driver.input) }
     }
@@ -194,7 +193,7 @@ extension AppModel {
     /// 시점 드래그를 시작할 때 임대를 잡고 시작 시점을 돌려준다.
     func visionBeginCameraDrag() -> VisionCamera? {
         guard !isRunning, let driver = visionDriver, let controller else { return nil }
-        guard claimInput() else { return nil }
+        guard claimStageInput() else { return nil }
         VisionDrivers.claimedAt[ObjectIdentifier(controller)] = Date()
         return driver.input.cameraState
     }
@@ -202,10 +201,11 @@ extension AppModel {
     /// 화면 드래그(시작점에서 포인트 단위로 끈 거리)로 시점을 바꾼다. pan이면 옮기고, 아니면 앞쪽 지점을 중심으로 돈다.
     func visionCameraDrag(from start: VisionCamera, dx: Double, dy: Double, pan: Bool) {
         guard let driver = visionDriver, !isRunning else { return }
-        // 끈 방향으로 장면이 따라오게 머리는 반대로 움직인다.
         let target = pan ? start.moved(right: -dx * 0.004, up: dy * 0.004)
                          : start.orbited(yaw: -dx * 0.25, pitch: dy * 0.25)
         driver.move { try driver.input.setCamera(target) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.objectWillChange.send() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.notifyStageObjectWillChange()
+        }
     }
 }

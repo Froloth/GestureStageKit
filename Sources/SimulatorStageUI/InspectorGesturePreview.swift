@@ -1,29 +1,38 @@
 import SwiftUI
+import AppKit
 import GestureKit
+
+public typealias GesturePreview = GesturePreviewThumbnail
 
 /// 지금 설정한 제스처를 작은 화면 위에 그린다. 손가락 경로, 시작점(빈 원), 끝점(채운 원).
 /// 포인터를 올리면 손가락이 실제 시간대로 움직이는 모습을 되풀이해 보여 준다.
-struct GesturePreviewThumbnail: View {
-    let sequence: TouchSequence
+public struct GesturePreviewThumbnail: View {
+    public let sequence: TouchSequence
     /// 세로 / 가로 비율.
-    let aspect: Double
-    var edge: ScreenEdge? = nil
+    public let aspect: Double
+    public var edge: ScreenEdge?
 
-    @Environment(\.theme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
-    static let box = CGSize(width: 62, height: 118)
+    public static let box = CGSize(width: 62, height: 118)
 
-    var body: some View {
+    public init(sequence: TouchSequence, aspect: Double, edge: ScreenEdge? = nil) {
+        self.sequence = sequence
+        self.aspect = aspect
+        self.edge = edge
+    }
+
+    public var body: some View {
         let size = fittedSize
+        let appearance = StageAppearance.current
         TimelineView(.animation(minimumInterval: 1 / 30, paused: !hovering)) { context in
             Canvas { ctx, canvasSize in
                 draw(in: &ctx, size: canvasSize, time: context.date.timeIntervalSinceReferenceDate)
             }
         }
         .frame(width: size.width, height: size.height)
-        .background(screenShape.fill(theme.canvas))
+        .background(screenShape.fill(Color(nsColor: appearance.canvasNSColor)))
         .overlay(screenShape.strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.12), lineWidth: 1))
         .clipShape(screenShape)
         .frame(width: Self.box.width, height: Self.box.height)
@@ -39,7 +48,7 @@ struct GesturePreviewThumbnail: View {
     }
 
     /// 상자 안에 비율을 지켜 들어가는 화면 크기.
-    private var fittedSize: CGSize {
+    public var fittedSize: CGSize {
         let a = max(0.3, aspect)
         let box = Self.box
         var w = box.width
@@ -49,7 +58,8 @@ struct GesturePreviewThumbnail: View {
     }
 
     private func draw(in ctx: inout GraphicsContext, size: CGSize, time: TimeInterval) {
-        let accent = theme.accent
+        let appearance = StageAppearance.current
+        let accent = Color(nsColor: appearance.accentNSColor)
         func map(_ p: NPoint) -> CGPoint { CGPoint(x: p.x * size.width, y: p.y * size.height) }
 
         // 가장자리 제스처는 시작 가장자리를 옅게 표시한다.
@@ -97,7 +107,7 @@ struct GesturePreviewThumbnail: View {
         if hovering, sequence.duration >= 0 {
             let loop = sequence.duration + 0.7
             let t = time.truncatingRemainder(dividingBy: max(loop, 0.8))
-            let touch = theme.touch
+            let touch = Color(nsColor: appearance.touchPreviewNSColor)
             for p in sequence.activePoints(at: t) {
                 let c = map(p)
                 ctx.fill(Path(ellipseIn: CGRect(x: c.x - 6, y: c.y - 6, width: 12, height: 12)), with: .color(touch.opacity(0.25)))

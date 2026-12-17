@@ -34,7 +34,14 @@ enum Fixture {
     /// A private directory next to the test products, so nothing is written to a temporary directory
     /// on another volume.
     static func scratch(_ name: String = "scratch") throws -> URL {
-        let root = Bundle(for: ScratchAnchor.self).bundleURL.deletingLastPathComponent()
+        let rawRoot = Bundle(for: ScratchAnchor.self).bundleURL.deletingLastPathComponent()
+        let root: URL = {
+            if let c = Darwin.realpath(rawRoot.path, nil) {
+                defer { free(c) }
+                return URL(fileURLWithPath: String(cString: c), isDirectory: true)
+            }
+            return rawRoot
+        }()
         let folder = root.appendingPathComponent("view-inspector-tests-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         return folder

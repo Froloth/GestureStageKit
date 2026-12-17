@@ -8,28 +8,53 @@ import CoreImage
 import IOSurface
 import simd
 import GestureKit
+#if canImport(SimBridge)
 import SimBridge
+#endif
 
 /// iPhone Duo 3D 힌지 스테이지.
 /// 로컬 Xcode에 `V68.usdz`가 있으면 Apple의 31-본 플렉시블 OLED 힌지 애니메이션과 내·외부 화면 메시에
 /// 실시간 `IOSurface` 프레임버퍼를 매핑해 렌더링하고, 골격 스키닝 행렬 기반 정밀 3D 레이캐스트로
 /// 실제 기기와 동일한 화면 터치·시스템 엣지 스와이프·앱 내 스크롤·3D 물리 측면 버튼·시점 회전·위치 이동을 지원한다.
-struct Foldable3DStageView: NSViewRepresentable {
-    @ObservedObject var model: AppModel
+public struct Foldable3DStageView<Host: SimulatorStageHost>: NSViewRepresentable {
+    @ObservedObject public var model: Host
 
-    func makeNSView(context: Context) -> Foldable3DSceneView {
+    public init(model: Host) {
+        self.model = model
+    }
+
+    public func makeNSView(context: Context) -> Foldable3DSceneView {
         let view = Foldable3DSceneView()
         view.configure(model: model)
         return view
     }
 
-    func updateNSView(_ nsView: Foldable3DSceneView, context: Context) {
+    public func updateNSView(_ nsView: Foldable3DSceneView, context: Context) {
         nsView.sync(model: model)
     }
 }
 
 @MainActor
-final class Foldable3DSceneView: SCNView {
+public final class Foldable3DSceneView: SCNView {
+    private struct ObservedHostSnapshot: Equatable {
+        var pins: [NPoint]
+        var pointerMode: PointerMode
+        var directFingers: Int
+        var showTouches: Bool
+        var showTrails: Bool
+        var fold3DMode: Fold3DInteractionMode
+
+        @MainActor
+        init(_ host: any SimulatorStageHost) {
+            pins = host.pins
+            pointerMode = host.pointerMode
+            directFingers = host.directFingers
+            showTouches = host.showTouches
+            showTrails = host.showTrails
+            fold3DMode = host.fold3DMode
+        }
+    }
+
     private enum HardwareButton3D: Equatable {
         case power
         case volumeUp
@@ -94,7 +119,8 @@ final class Foldable3DSceneView: SCNView {
         case touch(screenID: UInt32?, nativeRotation: Int, kind: TouchKind3D)
     }
 
-    private weak var model: AppModel?
+    public weak var model: (any SimulatorStageHost)?
+    private var lastHostSnapshot: ObservedHostSnapshot?
     private weak var attachedSession: GHDeviceSession?
     private var screenObserverToken: UUID?
     private var animationTimer: Timer?
@@ -202,33 +228,33 @@ final class Foldable3DSceneView: SCNView {
     private static let fallbackCIContext = CIContext(options: [.cacheIntermediates: false])
     private static let cameraFOVDegrees: CGFloat = 33.0
 
-    override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    public override var acceptsFirstResponder: Bool { true }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func becomeFirstResponder() -> Bool {
+    public override func becomeFirstResponder() -> Bool {
         model?.screenHasKeyboardFocus = true
         return super.becomeFirstResponder()
     }
 
-    override func resignFirstResponder() -> Bool {
+    public override func resignFirstResponder() -> Bool {
         model?.screenHasKeyboardFocus = false
         model?.releaseForwardedKeys()
         return super.resignFirstResponder()
     }
 
-    override init(frame: NSRect, options: [String: Any]? = nil) {
+    public override init(frame: NSRect, options: [String: Any]? = nil) {
         super.init(frame: frame, options: options)
         setupScene()
     }
 
-    override init(frame frameRect: NSRect) {
+    public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect, options: nil)
         setupScene()
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    public required init?(coder: NSCoder) { fatalError() }
 
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if window !== newWindow {
             model?.releaseForwardedKeys()
@@ -299,7 +325,7 @@ final class Foldable3DSceneView: SCNView {
         scrollWatchdog?.invalidate()
     }
 
-    override func updateTrackingAreas() {
+    public override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingAreaRef {
             removeTrackingArea(trackingAreaRef)
@@ -314,19 +340,35 @@ final class Foldable3DSceneView: SCNView {
         trackingAreaRef = area
     }
 
-    private static func locateV68USDZ() -> URL? {
+    public static func locateV68USDZ(developerDir: String? = nil) -> URL? {
         let fm = FileManager.default
         var candidates: [String] = [
             "/Applications/Xcode.app/Contents/SharedFrameworks/DeviceKit.framework/Versions/A/PlugIns/CoreDevicePopDeviceKitExtension.devicekitplugin/Contents/Resources/V68.usdz",
             "/Applications/Xcode.app/Contents/SharedFrameworks/DeviceKit.framework/Versions/A/Resources/V68.usdz",
             "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/DeviceTypes/iPhone 18 Duo.simdevicetype/Contents/Resources/V68.usdz"
         ]
-        let devDir = WorkspaceCoordinator.shared.developerDir
-        if devDir != "-" {
+        let devDir = developerDir ?? ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
+        if let devDir, !devDir.isEmpty, devDir != "-" {
             let xapp = URL(fileURLWithPath: devDir).deletingLastPathComponent().deletingLastPathComponent().path
+            candidates.insert("\(xapp)/Contents/SharedFrameworks/DeviceKit.framework/Versions/A/Resources/V68.usdz", at: 0)
             candidates.insert("\(xapp)/Contents/SharedFrameworks/DeviceKit.framework/Versions/A/PlugIns/CoreDevicePopDeviceKitExtension.devicekitplugin/Contents/Resources/V68.usdz", at: 0)
         }
         return candidates.first { fm.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
+
+    private func upgradeToV68IfAvailable(developerDir: String?) {
+        guard !usesV68Model,
+              let developerDir, !developerDir.isEmpty, developerDir != "-",
+              let url = Self.locateV68USDZ(developerDir: developerDir),
+              let v68 = try? SCNScene(url: url, options: nil) else { return }
+        fallbackLeftPivot?.removeFromParentNode()
+        fallbackRightPivot?.removeFromParentNode()
+        fallbackLeftPivot = nil
+        fallbackRightPivot = nil
+        fallbackInnerLeftNode = nil
+        fallbackInnerRightNode = nil
+        fallbackOuterNode = nil
+        installV68(v68)
     }
 
     private func setupScene() {
@@ -485,7 +527,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    private static func mapVisualToFramebuffer(dx: Double, dy: Double, nativeRotation: Int) -> NPoint {
+    public static func mapVisualToFramebuffer(dx: Double, dy: Double, nativeRotation: Int) -> NPoint {
         let normRot = ((nativeRotation % 360) + 360) % 360
         switch normRot {
         case 270: return NPoint(dy, 1.0 - dx).clamped
@@ -495,7 +537,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    static func mapFramebufferToVisual(fb: NPoint, nativeRotation: Int) -> NPoint {
+    public static func mapFramebufferToVisual(fb: NPoint, nativeRotation: Int) -> NPoint {
         let normRot = ((nativeRotation % 360) + 360) % 360
         switch normRot {
         case 270: return NPoint(1.0 - fb.y, fb.x).clamped
@@ -781,7 +823,7 @@ final class Foldable3DSceneView: SCNView {
         self.fallbackRightPivot = rightPivot
     }
 
-    private func inferredHingeDegrees(for model: AppModel) -> Double {
+    private func inferredHingeDegrees(for model: any SimulatorStageHost) -> Double {
         if let pos = model.hingePosition {
             return max(0, min(180, pos * 180.0))
         }
@@ -800,9 +842,10 @@ final class Foldable3DSceneView: SCNView {
         return displayedAngle < 45.0
     }
 
-    func configure(model: AppModel) {
+    public func configure(model: any SimulatorStageHost) {
         self.model = model
         touchOverlay.model = model
+        upgradeToV68IfAvailable(developerDir: model.developerDir ?? model.controller?.developerDir)
         observeModel(model)
         attachSession(model.controller?.session)
         let deg = inferredHingeDegrees(for: model)
@@ -868,34 +911,42 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    private func observeModel(_ model: AppModel) {
+    private func observeModel(_ model: any SimulatorStageHost) {
         cancellables.removeAll()
+        lastHostSnapshot = nil
+        observeHost(model)
         model.live.$touches.sink { [weak self] points in
             DispatchQueue.main.async {
                 self?.touchOverlay.recordTouches(points)
             }
         }.store(in: &cancellables)
-        Publishers.MergeMany(
-            model.live.$hoverEdge.map { _ in () }.eraseToAnyPublisher(),
-            model.$pins.map { _ in () }.eraseToAnyPublisher(),
-            model.$pointerMode.map { _ in () }.eraseToAnyPublisher(),
-            model.$directFingers.map { _ in () }.eraseToAnyPublisher(),
-            model.$showTouches.map { _ in () }.eraseToAnyPublisher(),
-            model.$showTrails.map { _ in () }.eraseToAnyPublisher(),
-            model.$fold3DMode.map { _ in () }.eraseToAnyPublisher()
-        ).sink { [weak self] in
+        model.live.$hoverEdge.removeDuplicates().sink { [weak self] _ in
             DispatchQueue.main.async {
                 self?.touchOverlay.needsDisplay = true
             }
         }.store(in: &cancellables)
     }
 
-    func sync(model: AppModel) {
-        if self.model !== model {
+    private func observeHost<H: SimulatorStageHost>(_ host: H) {
+        lastHostSnapshot = ObservedHostSnapshot(host)
+        host.objectWillChange.sink { [weak self, weak host] _ in
+            DispatchQueue.main.async {
+                guard let self, let host else { return }
+                let next = ObservedHostSnapshot(host)
+                guard next != self.lastHostSnapshot else { return }
+                self.lastHostSnapshot = next
+                self.touchOverlay.needsDisplay = true
+            }
+        }.store(in: &cancellables)
+    }
+
+    public func sync(model: any SimulatorStageHost) {
+        if (self.model as AnyObject?) !== (model as AnyObject) {
             self.model = model
             touchOverlay.model = model
             observeModel(model)
         }
+        upgradeToV68IfAvailable(developerDir: model.developerDir ?? model.controller?.developerDir)
         if model.controller?.session !== attachedSession {
             attachSession(model.controller?.session)
         }
@@ -921,7 +972,7 @@ final class Foldable3DSceneView: SCNView {
     }
 
     /// 회전·위치 이동·줌을 부드러운 애니메이션으로 정면 중앙(기본 시점)으로 되돌린다.
-    func animateCameraToFront() {
+    public func animateCameraToFront() {
         landscapeTilt = false
         targetYaw = 0.0
         targetPitch = 0.0
@@ -1773,13 +1824,13 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) {
+    public override func mouseMoved(with event: NSEvent) {
         model?.syncForwardedModifiers(event.modifierFlags)
         let pt = convert(event.locationInWindow, from: nil)
         updateHoverAndCursor(at: pt, modifiers: event.modifierFlags)
     }
 
-    override func mouseExited(with event: NSEvent) {
+    public override func mouseExited(with event: NSEvent) {
         hoveredHit = nil
         lastOptionCursorVisual = nil
         model?.live.hover = nil
@@ -1791,7 +1842,7 @@ final class Foldable3DSceneView: SCNView {
         NSCursor.arrow.set()
     }
 
-    override func flagsChanged(with event: NSEvent) {
+    public override func flagsChanged(with event: NSEvent) {
         applyModifierChange(event.modifierFlags)
         if model?.ax.picking != true {
             _ = forwardKey(event)
@@ -1883,7 +1934,7 @@ final class Foldable3DSceneView: SCNView {
 
     // MARK: - Mouse Down / Drag / Up (Touch, Option Multi-Touch, Pins, 3D Buttons, Pan & Orbit)
 
-    override func mouseDown(with event: NSEvent) {
+    public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let pt = convert(event.locationInWindow, from: nil)
         let mods = event.modifierFlags.intersection([.shift, .option, .command, .control])
@@ -2046,7 +2097,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    override func mouseDragged(with event: NSEvent) {
+    public override func mouseDragged(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let mods = event.modifierFlags.intersection([.shift, .option, .command, .control])
         flags = mods
@@ -2153,7 +2204,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    override func mouseUp(with event: NSEvent) {
+    public override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let mods = event.modifierFlags.intersection([.shift, .option, .command, .control])
         switch activeDrag {
@@ -2209,24 +2260,24 @@ final class Foldable3DSceneView: SCNView {
     }
 
     // 가운데(휠) 버튼 드래그 → 언제나 1:1 기기 위치 이동 (Pan)
-    override func otherMouseDown(with event: NSEvent) {
+    public override func otherMouseDown(with event: NSEvent) {
         isAnimatingCameraReset = false
         activeDrag = .pan(last: convert(event.locationInWindow, from: nil))
         NSCursor.closedHand.set()
     }
 
-    override func otherMouseDragged(with event: NSEvent) {
+    public override func otherMouseDragged(with event: NSEvent) {
         mouseDragged(with: event)
     }
 
-    override func otherMouseUp(with event: NSEvent) {
+    public override func otherMouseUp(with event: NSEvent) {
         activeDrag = .none
         let pt = convert(event.locationInWindow, from: nil)
         updateHoverAndCursor(at: pt, modifiers: event.modifierFlags)
     }
 
     // 우클릭: 끌면 1:1 기기 위치 이동 (Pan), 제자리 클릭이면 빠른 조작 메뉴
-    override func rightMouseDown(with event: NSEvent) {
+    public override func rightMouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         isAnimatingCameraReset = false
         let pt = convert(event.locationInWindow, from: nil)
@@ -2235,7 +2286,7 @@ final class Foldable3DSceneView: SCNView {
         rightDidPan = false
     }
 
-    override func rightMouseDragged(with event: NSEvent) {
+    public override func rightMouseDragged(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if let start = rightDragStart, !rightDidPan, hypot(pt.x - start.x, pt.y - start.y) >= 3.5 {
             rightDidPan = true
@@ -2254,7 +2305,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    override func rightMouseUp(with event: NSEvent) {
+    public override func rightMouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let wasPan = rightDidPan
         rightDragStart = nil
@@ -2306,7 +2357,7 @@ final class Foldable3DSceneView: SCNView {
         touchOverlay.needsDisplay = true
     }
 
-    override func magnify(with event: NSEvent) {
+    public override func magnify(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let mods = event.modifierFlags.intersection([.shift, .option, .command, .control])
         if model?.fold3DMode == .touch, model?.pointerMode == .touch, !mods.contains(.command) {
@@ -2330,7 +2381,7 @@ final class Foldable3DSceneView: SCNView {
         needsDisplay = true
     }
 
-    override func rotate(with event: NSEvent) {
+    public override func rotate(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let mods = event.modifierFlags.intersection([.shift, .option, .command, .control])
         guard model?.fold3DMode == .touch, model?.pointerMode == .touch, !mods.contains(.command) else { return }
@@ -2347,7 +2398,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    override func scrollWheel(with event: NSEvent) {
+    public override func scrollWheel(with event: NSEvent) {
         guard let model else { return }
         model.syncForwardedModifiers(event.modifierFlags)
         let mods = event.modifierFlags.intersection([.shift, .option, .command, .control])
@@ -2428,7 +2479,7 @@ final class Foldable3DSceneView: SCNView {
             if scrollScreenHit == nil {
                 scrollScreenHit = hit
                 scrollWheelTarget = hit.visual
-                model.submit3DTouch(phase: .began, point: hit.framebuffer)
+                model.submit3DTouch(phase: .began, point: hit.framebuffer, edge: nil)
             }
             if let target = scrollWheelTarget {
                 scrollWheelTarget = NPoint(target.x + dx, target.y + dy).clamped
@@ -2440,7 +2491,7 @@ final class Foldable3DSceneView: SCNView {
         stopWheelFollow()
         if event.phase.contains(.began) {
             scrollScreenHit = hit
-            model.submit3DTouch(phase: .began, point: hit.framebuffer)
+            model.submit3DTouch(phase: .began, point: hit.framebuffer, edge: nil)
             armScrollWatchdog()
         } else if let cur = scrollScreenHit {
             armScrollWatchdog()
@@ -2449,10 +2500,10 @@ final class Foldable3DSceneView: SCNView {
             let updated = ScreenHit(screenID: cur.screenID, visual: nextVis, framebuffer: nextFB, nativeRotation: cur.nativeRotation)
             scrollScreenHit = updated
             if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
-                model.submit3DTouch(phase: .ended, point: nextFB)
+                model.submit3DTouch(phase: .ended, point: nextFB, edge: nil)
                 scrollScreenHit = nil
             } else {
-                model.submit3DTouch(phase: .moved, point: nextFB)
+                model.submit3DTouch(phase: .moved, point: nextFB, edge: nil)
             }
         }
     }
@@ -2480,7 +2531,7 @@ final class Foldable3DSceneView: SCNView {
         if dist < 0.0005 {
             if wheelIdleSince == nil { wheelIdleSince = Date() }
             if let since = wheelIdleSince, Date().timeIntervalSince(since) >= 0.15 {
-                model.submit3DTouch(phase: .ended, point: cur.framebuffer)
+                model.submit3DTouch(phase: .ended, point: cur.framebuffer, edge: nil)
                 scrollScreenHit = nil
                 stopWheelFollow()
             }
@@ -2491,7 +2542,7 @@ final class Foldable3DSceneView: SCNView {
         let nextVis = NPoint(cur.visual.x + gapX / dist * step, cur.visual.y + gapY / dist * step).clamped
         let nextFB = Self.mapVisualToFramebuffer(dx: nextVis.x, dy: nextVis.y, nativeRotation: cur.nativeRotation)
         scrollScreenHit = ScreenHit(screenID: cur.screenID, visual: nextVis, framebuffer: nextFB, nativeRotation: cur.nativeRotation)
-        model.submit3DTouch(phase: .moved, point: nextFB)
+        model.submit3DTouch(phase: .moved, point: nextFB, edge: nil)
     }
 
     private func stopWheelFollow() {
@@ -2506,7 +2557,7 @@ final class Foldable3DSceneView: SCNView {
         scrollWatchdog = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let cur = self.scrollScreenHit else { return }
-                self.model?.submit3DTouch(phase: .ended, point: cur.framebuffer)
+                self.model?.submit3DTouch(phase: .ended, point: cur.framebuffer, edge: nil)
                 self.scrollScreenHit = nil
             }
         }
@@ -2514,7 +2565,7 @@ final class Foldable3DSceneView: SCNView {
 
     // MARK: - Hardware Keyboard Forwarding (Mac 키보드 → 3D 시뮬레이터 한글/영문 즉시 입력)
 
-    override func keyDown(with event: NSEvent) {
+    public override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, let model, !model.pins.isEmpty {
             model.clearPins()
             return
@@ -2524,7 +2575,7 @@ final class Foldable3DSceneView: SCNView {
         }
     }
 
-    override func keyUp(with event: NSEvent) {
+    public override func keyUp(with event: NSEvent) {
         if !forwardKey(event) {
             super.keyUp(with: event)
         }
@@ -2600,7 +2651,7 @@ final class Foldable3DSceneView: SCNView {
         guard let hit = contextMenuScreenHit else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(String(format: "%.3f %.3f", hit.visual.x, hit.visual.y), forType: .string)
-        model?.showToast(String(localized: "좌표를 복사했습니다"))
+        model?.showToast(String(localized: "좌표를 복사했습니다"), error: false)
     }
     @objc private func ctxResetCamera() { model?.reset3DFoldView() }
     @objc private func ctxResetAllDefault() { model?.resetDeviceToDefaultState() }
@@ -2614,7 +2665,7 @@ final class Foldable3DSceneView: SCNView {
 @MainActor
 private final class Fold3DTouchOverlayView: NSView {
     weak var host: Foldable3DSceneView?
-    weak var model: AppModel?
+    weak var model: (any SimulatorStageHost)?
     private var trails: [[NPoint]] = []
     private var fadeStart: Date?
     private var fadeTimer: Timer?
@@ -2709,7 +2760,7 @@ private final class Fold3DTouchOverlayView: NSView {
             guard tail.count > 1 else { continue }
             for i in 1..<tail.count {
                 let t = CGFloat(i) / CGFloat(tail.count - 1)
-                ctx.setStrokeColor((ThemeStore.drawing.touchMarkColor ?? .white).withAlphaComponent(0.75 * t * fade).cgColor)
+                ctx.setStrokeColor((StageAppearance.current.touchMarkColor ?? .white).withAlphaComponent(0.75 * t * fade).cgColor)
                 ctx.setLineWidth(2 + 7 * t)
                 ctx.move(to: tail[i - 1])
                 ctx.addLine(to: tail[i])
@@ -2724,10 +2775,10 @@ private final class Fold3DTouchOverlayView: NSView {
         let rect = CGRect(x: v.x - r, y: v.y - r, width: r * 2, height: r * 2)
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 6, color: NSColor.black.withAlphaComponent(0.38).cgColor)
-        ctx.setFillColor((ThemeStore.drawing.touchMarkColor?.withAlphaComponent(0.45) ?? NSColor.white.withAlphaComponent(0.58)).cgColor)
+        ctx.setFillColor((StageAppearance.current.touchMarkColor?.withAlphaComponent(0.45) ?? NSColor.white.withAlphaComponent(0.58)).cgColor)
         ctx.fillEllipse(in: rect)
         ctx.restoreGState()
-        ctx.setStrokeColor((ThemeStore.drawing.touchMarkColor ?? NSColor.black.withAlphaComponent(0.28)).cgColor)
+        ctx.setStrokeColor((StageAppearance.current.touchMarkColor ?? NSColor.black.withAlphaComponent(0.28)).cgColor)
         ctx.setLineWidth(1.2)
         ctx.strokeEllipse(in: rect.insetBy(dx: 0.5, dy: 0.5))
         if showNumber {
@@ -2760,7 +2811,7 @@ private final class Fold3DTouchOverlayView: NSView {
     }
 
     private func drawPin(_ ctx: CGContext, at v: CGPoint, index: Int) {
-        let accent = ThemeStore.drawing.accentNSColor
+        let accent = StageAppearance.current.accentNSColor
         let r: CGFloat = 18
         let rect = CGRect(x: v.x - r, y: v.y - r, width: r * 2, height: r * 2)
         ctx.saveGState()
@@ -2794,8 +2845,8 @@ private final class Fold3DTouchOverlayView: NSView {
         ctx.saveGState()
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
-        ctx.setStrokeColor(ThemeStore.drawing.accentNSColor.withAlphaComponent(0.9).cgColor)
-        ctx.setShadow(offset: .zero, blur: 10, color: ThemeStore.drawing.accentNSColor.cgColor)
+        ctx.setStrokeColor(StageAppearance.current.accentNSColor.withAlphaComponent(0.9).cgColor)
+        ctx.setShadow(offset: .zero, blur: 10, color: StageAppearance.current.accentNSColor.cgColor)
         ctx.setLineWidth(5.5)
         ctx.move(to: pts[0])
         for p in pts.dropFirst() { ctx.addLine(to: p) }
